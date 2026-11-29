@@ -4,9 +4,8 @@ import hmac
 import hashlib
 import secrets
 import ipaddress
-import socket
 from datetime import datetime, timezone
-from urllib.parse import urlsplit, quote
+from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
 
 import httpx
 from bson import ObjectId
@@ -23,6 +22,12 @@ ADMIN_USER = os.getenv("ADMIN_USERNAME", "")
 ADMIN_PASS = os.getenv("ADMIN_PASSWORD", "")
 SESSION_SECRET = os.getenv("SESSION_SECRET", "")
 COOKIE_SECURE = os.getenv("COOKIE_SECURE", "true").lower() == "true"
+
+STRIP_PATTERNS = [
+    re.compile(r"(?im)^\s*(?:🤖\s*)?(?:BotOwner|Bot\s*Owner|Premium\s*Bot)\s*:\s*@\S+.*$"),
+    re.compile(r"(?i)\bBotOwner\s*:\s*@\S+"),
+    re.compile(r"(?:🤖\s*)?Premium\s*Bot\s*:\s*@\S+"),
+]
 
 _client = None
 _database = None
@@ -103,6 +108,166 @@ def valid_source(url):
         return False
 
 
+def build_source_url(base_source_url, param_name, value):
+    parts = urlsplit(base_source_url)
+    pairs = [
+        (k, v) for (k, v) in parse_qsl(parts.query, keep_blank_values=True)
+        if k != param_name
+    ]
+    pairs.append((param_name, value))
+    new_query = urlencode(pairs)
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, new_query, parts.fragment))
+
+
+def clean_text(text):
+    cleaned = text
+    for pat in STRIP_PATTERNS:
+        cleaned = pat.sub("", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
+
+
+def clean_response(data):
+    if isinstance(data, str):
+        return clean_text(data)
+
+    if isinstance(data, list):
+        out = []
+        for item in data:
+            cleaned_item = clean_response(item)
+            if isinstance(cleaned_item, str) and not cleaned_item:
+                continue
+            out.append(cleaned_item)
+        return out
+
+    if isinstance(data, dict):
+        out = {}
+        for k, v in data.items():
+            if isinstance(k, str) and any(p.search(k) for p in STRIP_PATTERNS):
+                continue
+            cleaned_v = clean_response(v)
+            if isinstance(cleaned_v, str) and not cleaned_v and isinstance(v, str) and v.strip():
+                continue
+            out[k] = cleaned_v
+        return out
+
+    return data
+
+
+USER_PAGE = r"""
+<!doctype html>
+<html>
+<head>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>API Hub - User Console</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#0b1020;color:#e8ecf7;font:14px Arial}
+header{padding:18px;background:#151d32;display:flex;justify-content:space-between;align-items:center}
+a{color:#9ab0ff;text-decoration:none}
+main{max-width:860px;margin:25px auto;padding:0 14px}
+section{background:#151d32;border:1px solid #34415c;padding:20px;border-radius:13px;margin-bottom:16px}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+@media(max-width:600px){.row{grid-template-columns:1fr}}
+label{display:block;margin-top:6px;color:#c7d2ea}
+input,button{width:100%;padding:11px;margin:6px 0 12px;background:#0d1528;border:1px solid #43516e;color:white;border-radius:8px}
+button{background:#7892ff;color:#081126;border:0;font-weight:bold;cursor:pointer}
+button:hover{opacity:.95}
+.meta{display:flex;gap:14px;flex-wrap:wrap;margin-bottom:10px;color:#aebbd2;font-size:13px}
+pre{background:#0d1528;border:1px solid #2b3852;padding:14px;border-radius:8px;overflow:auto;max-height:420px;white-space:pre-wrap;word-break:break-word;margin:0}
+</style>
+</head>
+<body>
+<header>
+<b>API Hub User Console</b>
+<a href="/admin">Admin Login</a>
+</header>
+<main>
+<section>
+<h2>Test Your API Endpoint</h2>
+<form id="testForm">
+<label>API Endpoint (Path ya Full URL)</label>
+<input id="endpoint" value="/api/numinfo" placeholder="/api/numinfo या https://your-domain/api/numinfo" required>
+
+<div class="row">
+<div>
+<label>Query Parameter Name</label>
+<input id="paramName" value="num" placeholder="num" required>
+</div>
+<div>
+<label>Query Value</label>
+<input id="paramValue" placeholder="9876543210" required>
+</div>
+</div>
+
+<label>API Key (X-API-Key)</label>
+<input id="apiKey" type="password" placeholder="ah_..." required>
+
+<button type="submit">Send Request</button>
+</form>
+</section>
+
+<section id="resultBox" hidden>
+<div class="meta">
+<span id="statusBadge">Status: —</span>
+<span id="timeBadge">Time: —</span>
+<span id="urlBadge">URL: —</span>
+</div>
+<pre id="output"></pre>
+</section>
+</main>
+
+<script>
+const el = id => document.getElementById(id);
+
+el('testForm').onsubmit = async e => {
+  e.preventDefault();
+  const rawEp = el('endpoint').value.trim();
+  const pName = el('paramName').value.trim() || 'num';
+  const pVal = el('paramValue').value.trim();
+  const key = el('apiKey').value.trim();
+
+  const base = rawEp.startsWith('http://') || rawEp.startsWith('https://')
+    ? new URL(rawEp)
+    : new URL(rawEp.startsWith('/') ? rawEp : '/' + rawEp, location.origin);
+
+  base.searchParams.set(pName, pVal);
+
+  el('resultBox').hidden = false;
+  el('statusBadge').textContent = 'Status: Sending...';
+  el('timeBadge').textContent = 'Time: —';
+  el('urlBadge').textContent = 'URL: ' + base.toString();
+  el('output').textContent = 'Loading...';
+
+  const t0 = performance.now();
+  try {
+    const res = await fetch(base.toString(), {
+      method: 'GET',
+      headers: { 'X-API-Key': key }
+    });
+    const elapsed = Math.round(performance.now() - t0);
+    const text = await res.text();
+    el('statusBadge').textContent = 'Status: ' + res.status + ' ' + res.statusText;
+    el('timeBadge').textContent = 'Time: ' + elapsed + ' ms';
+
+    try {
+      el('output').textContent = JSON.stringify(JSON.parse(text), null, 2);
+    } catch {
+      el('output').textContent = text || '(Empty response)';
+    }
+  } catch (err) {
+    const elapsed = Math.round(performance.now() - t0);
+    el('statusBadge').textContent = 'Status: Network Error';
+    el('timeBadge').textContent = 'Time: ' + elapsed + ' ms';
+    el('output').textContent = err.message;
+  }
+};
+</script>
+</body>
+</html>
+"""
+
+
 LOGIN = r"""
 <!doctype html>
 <html>
@@ -155,7 +320,7 @@ DASH = r"""
 <style>
 *{box-sizing:border-box}
 body{margin:0;background:#0b1020;color:#e8ecf7;font:14px Arial}
-header{padding:18px;background:#151d32;display:flex;justify-content:space-between}
+header{padding:18px;background:#151d32;display:flex;justify-content:space-between;align-items:center}
 main{max-width:1100px;margin:25px auto;padding:0 14px}
 section{background:#151d32;border:1px solid #34415c;
 padding:17px;border-radius:13px;margin-bottom:16px}
@@ -166,6 +331,7 @@ button{padding:10px 13px;background:#7892ff;color:#081126;
 border:0;border-radius:8px;font-weight:bold;cursor:pointer}
 .red{background:#713b4b;color:white}
 .alt{background:#33415e;color:white}
+a{color:#9ab0ff;text-decoration:none;margin-right:12px}
 table{width:100%;border-collapse:collapse;min-width:750px}
 td,th{text-align:left;padding:10px;border-bottom:1px solid #34415c}
 .scroll{overflow:auto}
@@ -177,7 +343,10 @@ small{color:#aebbd2}
 <body>
 <header>
 <b>API Hub Dashboard</b>
+<div>
+<a href="/use">User Page</a>
 <button class="alt" onclick="logout()">Logout</button>
+</div>
 </header>
 <main>
 
@@ -196,17 +365,17 @@ small{color:#aebbd2}
 <input name="name" required maxlength="80" placeholder="My API">
 
 <label>Public API Path</label>
-<input name="path" required placeholder="/search">
+<input name="path" required placeholder="/numinfo">
 
 <label>Source API URL</label>
 <input name="source_url" type="url" required
-placeholder="https://example.com/?q=">
+placeholder="https://apibyomniscient.vercel.app/api/numinfo?num=">
 
 <label>Public Query Parameter</label>
 <input name="public_param" value="num" required>
 
 <label>Source Query Parameter</label>
-<input name="source_param" value="q" required>
+<input name="source_param" value="num" required>
 
 <label>Daily Request Limit</label>
 <input name="daily_limit" type="number" min="1" value="1000" required>
@@ -336,7 +505,16 @@ load();
 
 
 async def home(r):
-    return JSONResponse({"name": "API Hub", "status": "online"})
+    return JSONResponse({
+        "name": "API Hub",
+        "status": "online",
+        "user_console": "/use",
+        "admin": "/admin"
+    })
+
+
+async def user_console(r):
+    return HTMLResponse(USER_PAGE)
 
 
 async def health(r):
@@ -397,7 +575,7 @@ async def create_api(r):
         path = str(data["path"]).strip().strip("/")
         source = str(data["source_url"]).strip()
         public_param = str(data.get("public_param", "num")).strip()
-        source_param = str(data.get("source_param", "q")).strip()
+        source_param = str(data.get("source_param", "num")).strip()
         daily = int(data.get("daily_limit", 1000))
         monthly = int(data.get("monthly_limit", 10000))
     except Exception:
@@ -420,9 +598,6 @@ async def create_api(r):
 
     if daily < 1 or monthly < daily or monthly > 10000000:
         return error("Invalid request limits")
-
-    if not source.endswith("="):
-        return error("Source URL must end with its query parameter and =")
 
     d = db()
 
@@ -620,8 +795,10 @@ async def public_api(r):
         )
         return error("Monthly request limit exceeded", 429)
 
-    source_url = (
-        api["source_url"] + quote(value, safe="")
+    source_url = build_source_url(
+        api["source_url"],
+        api.get("source_param", api["public_param"]),
+        value
     )
 
     try:
@@ -631,21 +808,24 @@ async def public_api(r):
         ) as client:
             response = await client.get(source_url)
 
+        status_code = response.status_code if response.status_code != 204 else 200
         try:
-            result = response.json()
+            raw_data = response.json()
         except Exception:
-            result = {"result": response.text[:20000]}
+            raw_data = {"result": response.text[:20000]}
+
+        result = clean_response(raw_data)
 
         d.api_logs.insert_one({
             "api": api["name"],
             "path": path,
-            "status": response.status_code,
+            "status": status_code,
             "created_at": current
         })
 
         return JSONResponse(
             result,
-            status_code=response.status_code
+            status_code=status_code
         )
 
     except httpx.TimeoutException:
@@ -675,6 +855,7 @@ async def logs(r):
 
 routes = [
     Route("/", home),
+    Route("/use", user_console),
     Route("/health", health),
     Route("/admin", admin_page),
     Route("/admin/dashboard", dashboard),
